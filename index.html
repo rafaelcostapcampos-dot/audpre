@@ -257,7 +257,9 @@
     </div>
   </div>
 
-  <button id="analisar" class="btn">Analisar solicitação</button>\n\n  <div id="dutPanel"></div>
+  <button id="analisar" class="btn">Analisar solicitação</button>
+
+  <div id="dutPanel"></div>
 
   <!-- ===================== RESULTADO ===================== -->
   <div id="erro" class="erro"></div>
@@ -342,6 +344,9 @@ const GENERICOS = new Set("consulta exame cirurgia tratamento teste pesquisa ter
 function tokeniza(s){
   return normkw(s).split(" ").filter(w=> w.length>2 && !STOPWORDS.has(w));
 }
+const ALIASES = [
+  { re:/\bpet\b|petscan|pet[\s-]?ct|pet[\s-]?tc|psma|fdg/, ns:[60] }
+];
 function buscaDUTs(proc, indic){
   const q = new Set(tokeniza(proc + " " + indic));
   if(!q.size) return [];
@@ -358,7 +363,13 @@ function buscaDUTs(proc, indic){
   }).filter(Boolean)
     .filter(r=> r.dist>=1 && (r.hit>=2 || r.ntitulo<=2 || r.hit/r.ntitulo>=0.4 || r.score>=50))
     .sort((a,b)=> b.score-a.score);
-  return res.slice(0,3);
+  const alvoTudo = normkw(proc+" "+indic);
+  let forced=[];
+  ALIASES.forEach(a=>{ if(a.re.test(alvoTudo)) a.ns.forEach(n=>forced.push(n)); });
+  const comb = [...new Set(forced)].map(n=> window.DUTS.find(d=>d.n===n)).filter(Boolean)
+      .map(d=>({n:d.n,titulo:d.titulo,texto:d.texto,score:999}));
+  res.forEach(r=>{ if(!comb.some(x=>x.n===r.n)) comb.push(r); });
+  return comb.slice(0,3);
 }
 function blocoDUTs(lista){
   if(!lista || !lista.length){
@@ -453,23 +464,52 @@ DADOS DA SOLICITAÇÃO
 
 ${blocoDUTs(dutsAuto)}${d.dut ? "\n\nTEXTO ADICIONAL COLADO PELO REGULADOR (prioridade máxima):\n\"\"\"\n"+d.dut+"\n\"\"\"" : ""}
 
-RESPONDA APENAS com um objeto JSON válido, sem markdown, sem crases, sem texto antes ou depois, exatamente neste formato:
-{
-  "veredito": "APROVAR | NEGAR | ANALISAR",
-  "resumo": "uma frase curta com a conclusão",
-  "disponivel_pmedgu": true/false,
-  "justificativa": "explicação clara do porquê da decisão (2 a 4 frases)",
-  "criterios": [ { "fonte": "DUT Anexo II | Rol ANS | Conhecimento geral (verificar)", "descricao": "critério aplicado" } ],
-  "analise_tecnica": "avaliação de lateralidade, níveis, coerência do pedido com a indicação; escreva 'Sem inconsistências técnicas identificadas.' se não houver",
-  "info_faltante": ["itens que faltam — vazio se não houver"],
-  "alertas": ["alertas relevantes — vazio se não houver"],
-  "confianca": "alta | media | baixa"
-}`;
+RESPONDA em texto puro, EXATAMENTE neste formato de campos (um campo por linha, sem markdown, sem JSON, sem crases). NÃO use aspas duplas dentro dos textos.
+
+VEREDITO: APROVAR ou NEGAR ou ANALISAR
+RESUMO: uma frase curta com a conclusão
+PMEDGU: sim ou nao
+JUSTIFICATIVA: explicação clara do porquê da decisão, 2 a 4 frases, tudo em uma única linha
+CRITERIO: fonte || descrição do critério
+(repita a linha CRITERIO para cada critério aplicado; a fonte deve ser DUT Anexo II com o número, ou Rol ANS, ou Conhecimento geral (verificar); se não houver, escreva CRITERIO: -)
+TECNICA: avaliação de lateralidade, número de níveis e coerência do pedido com a indicação; escreva Sem inconsistências técnicas identificadas. se não houver
+FALTA: informação que falta para decidir (repita a linha para cada item; escreva FALTA: - se não houver)
+ALERTA: alerta relevante (repita a linha para cada item; escreva ALERTA: - se não houver)
+CONFIANCA: alta ou media ou baixa`;
 }
 
 /* ============================================================
    CHAMADA À API
    ============================================================ */
+function parseParecer(txt){
+  const linhas = String(txt||"").split(/\r?\n/);
+  const r = { veredito:"ANALISAR", resumo:"", disponivel_pmedgu:false,
+    justificativa:"", analise_tecnica:"", criterios:[], info_faltante:[], alertas:[], confianca:"" };
+  const keyRe=/^\s*(VEREDITO|RESUMO|PMEDGU|JUSTIFICATIVA|CRITERIO|TECNICA|FALTA|ALERTA|CONFIANCA)\s*:\s?([\s\S]*)$/i;
+  let atual=null;
+  for(const ln of linhas){
+    const m=ln.match(keyRe);
+    if(m){
+      const key=m[1].toUpperCase(), val=(m[2]||"").trim();
+      atual=key;
+      if(key==="VEREDITO"){ r.veredito=((val.toUpperCase().match(/APROVAR|NEGAR|ANALISAR/))||["ANALISAR"])[0]; }
+      else if(key==="RESUMO"){ r.resumo=val; }
+      else if(key==="PMEDGU"){ r.disponivel_pmedgu=/^s|sim|true/i.test(val); }
+      else if(key==="JUSTIFICATIVA"){ r.justificativa=val; }
+      else if(key==="TECNICA"){ r.analise_tecnica=val; }
+      else if(key==="CONFIANCA"){ r.confianca=val.toLowerCase(); }
+      else if(key==="CRITERIO"){ if(val && val!=="-"){ const p=val.split("||"); r.criterios.push({fonte:(p[0]||"").trim(), descricao:(p[1]||p[0]||"").trim()}); } }
+      else if(key==="FALTA"){ if(val && val!=="-") r.info_faltante.push(val); }
+      else if(key==="ALERTA"){ if(val && val!=="-") r.alertas.push(val); }
+    } else if(atual && ln.trim()){
+      if(atual==="JUSTIFICATIVA") r.justificativa+=" "+ln.trim();
+      else if(atual==="TECNICA") r.analise_tecnica+=" "+ln.trim();
+      else if(atual==="RESUMO") r.resumo+=" "+ln.trim();
+    }
+  }
+  return r;
+}
+
 async function chamaClaude(prompt){
   const usandoProxy = !!PROXY_URL;
   // Direto (teste no claude.ai): JSON + api.anthropic.com.
@@ -490,10 +530,8 @@ async function chamaClaude(prompt){
   if(data.error){ throw new Error(data.error + (data.detalhe ? " — "+data.detalhe : "")); }
   const texto = (data.content||[])
     .filter(b=>b.type==="text").map(b=>b.text).join("\n").trim();
-  const limpo = texto.replace(/```json/gi,"").replace(/```/g,"").trim();
-  const ini = limpo.indexOf("{"), fim = limpo.lastIndexOf("}");
-  if(ini<0||fim<0) throw new Error("Resposta sem JSON válido.");
-  return JSON.parse(limpo.slice(ini,fim+1));
+  if(!texto) throw new Error("Resposta vazia do modelo.");
+  return texto.replace(/```[a-z]*/gi,"").replace(/```/g,"").trim();
 }
 
 /* ============================================================
@@ -561,7 +599,7 @@ btn.addEventListener("click", async ()=>{
   const dutsAuto = buscaDUTs(d.procedimento, d.indicacao);
   renderDUTs(dutsAuto);
   try{
-    const r = await chamaClaude(montaPrompt(d, dutsAuto));
+    const r = parseParecer(await chamaClaude(montaPrompt(d, dutsAuto)));
     renderiza(r);
   }catch(e){
     const dica = PROXY_URL ? "" : " — se o site estiver publicado no GitHub Pages, configure a constante PROXY_URL com seu proxy do Apps Script (a chamada direta só funciona dentro do Claude.ai).";
